@@ -27,16 +27,18 @@
   (with-thunk (body)
     `(call-with-native-endianess ,subject ,body)))
 
-(defun call-with-stream-for-section (elf section thunk)
+(defvar *source*)
+
+(defmethod call-with-stream-for-section ((elf elf:elf) section thunk)
   (let ((data (elf:data
                (or (elf:named-section elf section)
                    (error "~a: no such section: ~a" elf section)))))
     (with-open-stream (stream (flex:make-in-memory-input-stream data))
       (funcall thunk stream))))
 
-(defmacro with-stream-for-section ((stream elf section) &body body)
+(defmacro with-stream-for-section ((stream section &optional (source '*source*)) &body body)
   (with-thunk (body stream)
-    `(call-with-stream-for-section ,elf ,section ,body)))
+    `(call-with-stream-for-section ,source ,section ,body)))
 
 
 
@@ -144,6 +146,8 @@
   (:split-type    #x06)
   (:lo-user       #x80)
   (:hi-user       #xff))
+
+(defvar *unit*)
 
 (defclass compilation-unit ()
   ((bitness       :type (member 32 64))
@@ -428,9 +432,46 @@
   (:addrx3         #x2b)
   (:addrx4         #x2c))
 
+(defun string-from-offset (offset)
+  ;; TODO
+  "dummy")
+
+(defun line-number-list-from-offset (offset)
+  ;;
+  )
+
+(defun addr-from-offset (offset)
+  ;; TODO
+  0)
+
+(defun read-data (stream count)
+  (loop repeat count collect (read-byte stream)))
+
 (defun read-form (stream form)
   (ecase form
-    ))
+    (:data1  (read-data stream 1))
+    (:data2  (read-data stream 2))
+    (:data4  (read-data stream 4))
+    (:data8  (read-data stream 8))
+    (:data16 (read-data stream 16))
+
+    (:sdata (read-sleb128 stream))
+    (:udata (read-uleb128 stream))
+
+    (:sec-offset (line-number-list-from-offset (read-unsigned stream (native-size *unit*))))
+    
+    (:strx  (string-from-offset (read-uleb128 stream)))
+    (:strx1 (string-from-offset (read-unsigned stream 1)))
+    (:strx2 (string-from-offset (read-unsigned stream 2)))
+    (:strx3 (string-from-offset (read-unsigned stream 3)))
+    (:strx4 (string-from-offset (read-unsigned stream 4)))
+
+    ;; TODO those are relative to the DW_AT_attr_base of the current compilation unit
+    (:addrx  (addr-from-offset (read-uleb128 stream)))
+    (:addrx1 (addr-from-offset (read-unsigned stream 1)))
+    (:addrx2 (addr-from-offset (read-unsigned stream 2)))
+    (:addrx3 (addr-from-offset (read-unsigned stream 3)))
+    (:addrx4 (addr-from-offset (read-unsigned stream 4)))))
 
 (defenum (*bool* :size 1) ()
   (nil 0)
@@ -515,10 +556,17 @@
                         unless (zerop code)
                           collect (read-entry stream (gethash code abbreviations))))))
 
-(defun read-compilation-unit (stream elf)
-  (with-native-endianess (elf)
-    (lret ((unit (make-instance 'compilation-unit)))
-      (parse-unit-header stream unit)
-      (with-stream-for-section (abbrev-stream elf ".debug_abbrev")
-        (parse-abbrev-section abbrev-stream unit))
-      (parse-entries stream unit))))
+(defun read-compilation-unit (stream)
+  (lret ((*unit* (make-instance 'compilation-unit)))
+    (parse-unit-header stream *unit*)
+    (with-stream-for-section (abbrev-stream ".debug_abbrev")
+      (parse-abbrev-section abbrev-stream *unit*))
+    (parse-entries stream *unit*)))
+
+#+nil
+(progn
+  (defvar *elf* (elf:read-elf "sandbox.o"))
+  (let ((*source* *elf*))
+    (with-native-endianess (*source*)
+      (with-stream-for-section (s ".debug_info")
+        (read-compilation-unit s)))))
