@@ -160,21 +160,20 @@
   (:lo-user       #x80)
   (:hi-user       #xff))
 
-(defvar *unit*)
-
 (defclass compilation-unit ()
-  ((bitness       :type (member 32 64))
+  ((bitness       :type (member 32 64) :reader unit-bitness)
    (length        :type (integer 0 *))
    (end           :type (integer 0 *))
    (version       :type (integer 1 *))
    (type          :type *unit-type*)
-   (address-size  :type (integer 1 *))
+   (address-size  :type (integer 1 *) :reader address-size)
    (abbrev-offset :type (integer 0 *))
    (abbreviations :type hash-table :initform (make-hash-table :test #'eql))
-   (entries       :type list)))
+   (entries       :type list)
+   (unit-entry    :type debug-information-entry :reader unit-entry)))
 
 (defmethod native-size ((unit compilation-unit))
-  (/ (slot-value unit 'bitness) 8))
+  (/ (unit-bitness unit) 8))
 
 (defun parse-unit-header (stream unit)
   (with-slots (bitness length end version type address-size abbrev-offset) unit
@@ -273,6 +272,8 @@
 
   (:lo-user #x4080)
   (:hi-user #xffff))
+
+(defparameter *unit-tags* '(:compile-unit :partial-unit :imported-unit :type-unit :skeleton-unit))
 
 (defenum (*attribute* :size :leb128) ()
   (:end 0)
@@ -450,22 +451,24 @@
     (file-position debug-str offset)
     (read-string debug-str)))
 
-(defun string-from-indirect-offset (offset)
+(defun string-from-indirect-offset (offset unit)
   (string-from-offset
    (with-stream-for-section (str-offsets ".debug_str_offsets")
-     ;; FIXME that's... not how it works
-     (file-position str-offsets offset)
-     (read-unsigned str-offsets (native-size *unit*)))))
+     (let ((offset (+ (* offset (native-size unit))
+                      (ecase (unit-bitness unit) ; FIXME what if the bitness for debug_str_offsets
+                        (32 4)                   ; is not the same as the unit's?
+                        (64 12)) ; unit_length
+                      2          ; version
+                      2)))       ; padding
+       (file-position str-offsets offset)
+       (read-unsigned str-offsets (native-size unit))))))
 
-(defun line-number-list-from-offset (offset)
-  ;;
+(defun addr-from-offset (offset unit)
+  (declare (ignore offset unit))
   )
 
-(defun addr-from-offset (offset)
-  ;; TODO
-  0)
-
 (defun internal-entry-reference (offset)
+  (declare (ignore offset))
   ;; TODO
   )
 
@@ -473,7 +476,7 @@
   ;; TODO
   (read-data stream length))
 
-(defun read-form (stream form)
+(defun read-form (stream form unit)
   (ecase form
     ((:data1 :data2 :data4 :data8 :data16)
      (read-data stream (ecase form
@@ -491,10 +494,11 @@
     (:flag (not (zerop (read-unsigned stream 1))))
     (:flag-present t)
 
-    (:sec-offset (line-number-list-from-offset (read-unsigned stream (native-size *unit*))))
+    (:sec-offset (read-unsigned stream (native-size unit)))
 
     (:string (read-string stream))
     ;; TODO :strp, :line-strp, :strp-sup
+    (:strp (string-from-offset (read-unsigned stream (native-size unit))))
     ((:strx :strx1 :strx2 :strx3 :strx4)
      (string-from-indirect-offset
       (ecase form
@@ -502,7 +506,8 @@
         (:strx1 (read-unsigned stream 1))
         (:strx2 (read-unsigned stream 2))
         (:strx3 (read-unsigned stream 3))
-        (:strx4 (read-unsigned stream 4)))))
+        (:strx4 (read-unsigned stream 4)))
+      unit))
 
     ;; TODO those are relative to the DW_AT_attr_base of the current compilation unit
     ((:addrx :addrx1 :addrx2 :addrx3 :addrx4)
@@ -512,12 +517,13 @@
         (:addrx1 (read-unsigned stream 1))
         (:addrx2 (read-unsigned stream 2))
         (:addrx3 (read-unsigned stream 3))
-        (:addrx4 (read-unsigned stream 4)))))
+        (:addrx4 (read-unsigned stream 4)))
+      unit))
 
     ((:ref-udata :ref1 :ref2 :ref4 :ref8)
      (internal-entry-reference
       (ecase form
-        (:ref-udata  (read-uleb128 stream))
+        (:ref-udata (read-uleb128 stream))
         (:ref1 (read-unsigned stream 1))
         (:ref2 (read-unsigned stream 2))
         (:ref4 (read-unsigned stream 4))
@@ -550,11 +556,11 @@
     (print-unreadable-object (attr stream :type t)
       (format stream "~a: ~a" name form))))
 
-(defgeneric read-attribute-value (stream attr)
-  (:method (stream (attr attribute))
+(defgeneric read-attribute-value (stream attr unit)
+  (:method (stream (attr attribute) unit)
     ;; TODO coerce to appropriate class
-    (read-form stream (form attr)))
-  (:method (stream (attr implicit-const))
+    (read-form stream (form attr) unit))
+  (:method (stream (attr implicit-const) unit)
     ;; ditto.
     (value attr)))
 
@@ -593,29 +599,34 @@
                  :reader abbreviation) ; lol
    (attributes   :type hash-table :initform (make-hash-table :test #'equalp))))
 
-(defun read-entry (stream abbrev)
+(defun read-entry (stream abbrev unit)
   (lret ((entry (make-instance 'debug-information-entry :abbreviation abbrev)))
     (with-slots (attributes) entry
       (loop for attr in (attributes abbrev) do
-        (setf (gethash (name attr) attributes) (read-attribute-value stream attr))))))
+        (setf (gethash (name attr) attributes) (read-attribute-value stream attr unit))))))
 
 (defun parse-entries (stream unit)
-  (with-slots (end abbreviations entries) unit
+  (with-slots (end abbreviations entries unit-entry) unit
     (setf entries (loop while (< (file-position stream) end)
                         for code = (read-uleb128 stream)
                         unless (zerop code)
-                          collect (read-entry stream (gethash code abbreviations))))))
+                          collect (read-entry stream (gethash code abbreviations) unit))
+          unit-entry (car entries))
+    (let ((tag (~> unit-entry abbreviation tag)))
+      (assert (member tag *unit-tags*) nil
+              "Malformed compilation unit ~a: first entry was expected to contain information related to this compilation unit, but it instead has tag ~a"
+              unit tag))))
 
 (defun read-compilation-unit (debug-info)
-  (lret ((*unit* (make-instance 'compilation-unit)))
-    (parse-unit-header debug-info *unit*)
+  (lret ((unit (make-instance 'compilation-unit)))
+    (parse-unit-header debug-info unit)
     (with-stream-for-section (debug-abbrev ".debug_abbrev")
-      (parse-abbrev-section debug-abbrev *unit*))
-    (parse-entries debug-info *unit*)))
+      (parse-abbrev-section debug-abbrev unit))
+    (parse-entries debug-info unit)))
 
 #+nil
 (progn
-  (defvar *elf* (elf:read-elf "sandbox.o"))
+  (defvar *elf* (elf:read-elf "libsandbox.so"))
   (let ((*source* *elf*))
     (with-native-endianess (*source*)
       (with-stream-for-section (s ".debug_info")
