@@ -72,6 +72,19 @@
          (bytes (ceiling (log u 256))))
     (unsigned->signed u bytes (- (* bytes 8) 2))))
 
+(defun read-string (stream)
+  "Read a NULL-terminated UTF-8 string"
+  (let ((stream (flex:make-flexi-stream stream :external-format (flex:make-external-format :utf-8))))
+    (with-output-to-string (s)
+      (loop until (zerop (flex:peek-byte stream nil nil 0)) do
+        (write-char (read-char stream) s))
+      (read-byte stream nil 0 ))))
+
+(defun read-data (stream count)
+  (lret ((data (make-array count :element-type 'octet)))
+    (loop for n from 0 repeat count do
+      (setf (aref data n) (read-byte stream)))))
+
 
 
 (defclass enum ()
@@ -128,7 +141,7 @@
     (with-slots (values) enum
       (assocdr key values))))
 
-(defmethod read-enum (stream (enum enum) &key (size (enum-size enum)) (permissive t))  
+(defmethod read-enum (stream (enum enum) &key (size (enum-size enum)) (permissive t))
   (enum-key enum
             (etypecase size
               ((integer 1 *) (read-unsigned stream size))
@@ -171,10 +184,10 @@
       (setf bitness 64
             length (read-unsigned stream 8)))
     (setf end (+ length (file-position stream)))
-    
+
     (setf version (read-unsigned stream 2))
     (unless (= version 5)
-      (warn "Potentially-unsupported DWARF version ~a, thread carefully." version))    
+      (warn "Potentially-unsupported DWARF version ~a, thread carefully." version))
 
     (setf type (read-enum stream *unit-type*))
     (assert (member type '(:compile :partial)) nil
@@ -184,7 +197,7 @@
             type)
 
     (setf address-size (read-unsigned stream 1))
-    
+
     (setf abbrev-offset (read-unsigned stream (native-size unit)))))
 
 (defenum (*tag* :size :leb128) ()
@@ -263,7 +276,7 @@
 
 (defenum (*attribute* :size :leb128) ()
   (:end 0)
-  
+
   (:sibling                 #x01)
   (:location                #x02)
   (:name                    #x03)
@@ -383,7 +396,7 @@
   (:deleted                 #x8a)
   (:defaulted               #x8b)
   (:loclists-base           #x8c)
-  
+
   (:lo-user #x2000)
   (:hi-user #x3fff))
 
@@ -433,8 +446,16 @@
   (:addrx4         #x2c))
 
 (defun string-from-offset (offset)
-  ;; TODO
-  "dummy")
+  (with-stream-for-section (debug-str ".debug_str")
+    (file-position debug-str offset)
+    (read-string debug-str)))
+
+(defun string-from-indirect-offset (offset)
+  (string-from-offset
+   (with-stream-for-section (str-offsets ".debug_str_offsets")
+     ;; FIXME that's... not how it works
+     (file-position str-offsets offset)
+     (read-unsigned str-offsets (native-size *unit*)))))
 
 (defun line-number-list-from-offset (offset)
   ;;
@@ -444,34 +465,63 @@
   ;; TODO
   0)
 
-(defun read-data (stream count)
-  (loop repeat count collect (read-byte stream)))
+(defun internal-entry-reference (offset)
+  ;; TODO
+  )
+
+(defun read-expression (stream length)
+  ;; TODO
+  (read-data stream length))
 
 (defun read-form (stream form)
   (ecase form
-    (:data1  (read-data stream 1))
-    (:data2  (read-data stream 2))
-    (:data4  (read-data stream 4))
-    (:data8  (read-data stream 8))
-    (:data16 (read-data stream 16))
+    ((:data1 :data2 :data4 :data8 :data16)
+     (read-data stream (ecase form
+                         (:data1  1)
+                         (:data2  2)
+                         (:data4  4)
+                         (:data8  8)
+                         (:data16 16))))
 
     (:sdata (read-sleb128 stream))
     (:udata (read-uleb128 stream))
 
+    (:exprloc (read-expression stream (read-uleb128 stream)))
+
+    (:flag (not (zerop (read-unsigned stream 1))))
+    (:flag-present t)
+
     (:sec-offset (line-number-list-from-offset (read-unsigned stream (native-size *unit*))))
-    
-    (:strx  (string-from-offset (read-uleb128 stream)))
-    (:strx1 (string-from-offset (read-unsigned stream 1)))
-    (:strx2 (string-from-offset (read-unsigned stream 2)))
-    (:strx3 (string-from-offset (read-unsigned stream 3)))
-    (:strx4 (string-from-offset (read-unsigned stream 4)))
+
+    (:string (read-string stream))
+    ;; TODO :strp, :line-strp, :strp-sup
+    ((:strx :strx1 :strx2 :strx3 :strx4)
+     (string-from-indirect-offset
+      (ecase form
+        (:strx  (read-uleb128 stream))
+        (:strx1 (read-unsigned stream 1))
+        (:strx2 (read-unsigned stream 2))
+        (:strx3 (read-unsigned stream 3))
+        (:strx4 (read-unsigned stream 4)))))
 
     ;; TODO those are relative to the DW_AT_attr_base of the current compilation unit
-    (:addrx  (addr-from-offset (read-uleb128 stream)))
-    (:addrx1 (addr-from-offset (read-unsigned stream 1)))
-    (:addrx2 (addr-from-offset (read-unsigned stream 2)))
-    (:addrx3 (addr-from-offset (read-unsigned stream 3)))
-    (:addrx4 (addr-from-offset (read-unsigned stream 4)))))
+    ((:addrx :addrx1 :addrx2 :addrx3 :addrx4)
+     (addr-from-offset
+      (ecase form
+        (:addrx  (read-uleb128 stream))
+        (:addrx1 (read-unsigned stream 1))
+        (:addrx2 (read-unsigned stream 2))
+        (:addrx3 (read-unsigned stream 3))
+        (:addrx4 (read-unsigned stream 4)))))
+
+    ((:ref-udata :ref1 :ref2 :ref4 :ref8)
+     (internal-entry-reference
+      (ecase form
+        (:ref-udata  (read-uleb128 stream))
+        (:ref1 (read-unsigned stream 1))
+        (:ref2 (read-unsigned stream 2))
+        (:ref4 (read-unsigned stream 4))
+        (:ref8 (read-unsigned stream 8)))))))
 
 (defenum (*bool* :size 1) ()
   (nil 0)
@@ -556,12 +606,12 @@
                         unless (zerop code)
                           collect (read-entry stream (gethash code abbreviations))))))
 
-(defun read-compilation-unit (stream)
+(defun read-compilation-unit (debug-info)
   (lret ((*unit* (make-instance 'compilation-unit)))
-    (parse-unit-header stream *unit*)
-    (with-stream-for-section (abbrev-stream ".debug_abbrev")
-      (parse-abbrev-section abbrev-stream *unit*))
-    (parse-entries stream *unit*)))
+    (parse-unit-header debug-info *unit*)
+    (with-stream-for-section (debug-abbrev ".debug_abbrev")
+      (parse-abbrev-section debug-abbrev *unit*))
+    (parse-entries debug-info *unit*)))
 
 #+nil
 (progn
