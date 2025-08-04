@@ -1,2 +1,5 @@
 *.fasl
 *.o
+
+libsandbox.*
+sandbox.*
