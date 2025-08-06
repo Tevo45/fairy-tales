@@ -30,13 +30,13 @@
 
 
 
-(defform addr   `(unsigned :native))
-(defform off    `(unsigned :native))
-(defform half   `(unsigned 2))
-(defform word   `(unsigned 4))
-(defform sword  `(signed 4))
-(defform xword  `(unsigned 8))
-(defform sxword `(signed 8))
+(defform addr   `(aligned (unsigned :native) :native))
+(defform off    `(aligned (unsigned :native) :native))
+(defform half   `(aligned (unsigned 2) 2))
+(defform word   `(aligned (unsigned 4) 4))
+(defform sword  `(aligned (signed 4) 4))
+(defform xword  `(aligned (unsigned 8) 8))
+(defform sxword `(aligned (signed 8) 8))
 
 (defform unsigned-char `(unsigned 1))
 

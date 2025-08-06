@@ -16,7 +16,9 @@
 
            #:collect #:hash-from
 
-           #:parsing #:align)
+           #:align #:aligned
+
+           #:parsing)
   (:use :cl :alexandria :serapeum)
   (:import-from :fairy-tales/stream #:native-endianess #:word-size)
   (:import-from :in-nomine #:define-namespace)
@@ -49,10 +51,16 @@
 
 
 
+(defgeneric normalize-length (stream size)
+  (:method (stream (size integer))
+    size)
+  (:method ((stream word-size) (size (eql :native)))
+    (word-size stream)))
+
+
+
 (defreader (unsigned bytes &optional endianess) (stream)
-  (let ((u 0))
-    (when (eql bytes :native)
-      (setf bytes (word-size stream)))
+  (let ((u 0) (bytes (normalize-length stream bytes)))
     (labels ((parse (n)
                (setf (ldb (byte 8 (* 8 n)) u) (read-byte stream))))
       (if (= bytes 1)
@@ -202,9 +210,21 @@
                    (unless (nth-value 1 place)
                      (warn "Duplicate key in HASH-FROM: ~a" key))
                    (setf place entry)))
-           data)))))
+           data))))
 
 (define-indentation hash-from (4 &body))
+
+
+
+(defun align (stream alignment)
+  (~> (file-position stream)
+      (ceiling alignment)
+      (* alignment)
+      (file-position stream _)))
+
+(defreader (aligned form &optional (n (word-size stream))) (stream)
+  (align stream (normalize-length stream n))
+  (read-form stream form))
 
 
 
@@ -215,9 +235,3 @@
            (dolist (entry bindings-and-forms)
              (destructuring-bind (binding form) entry
                (collect `(setf ,binding (read-form ,stream ,form)))))))))
-
-(defun align (stream alignment)
-  (~> (file-position stream)
-      (ceiling alignment)
-      (* alignment)
-      (file-position stream _)))
