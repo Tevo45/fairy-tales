@@ -93,8 +93,8 @@
 (defreader (string &key (external-format :utf-8)) (stream)
   ;; FIXME we shouldn't create a flexi-stream, but rather just assume that STREAM is appropriate as
   ;; an argument to READ-CHAR
-  (let ((stream (~> (flex:make-external-format external-format)
-                    (flex:make-flexi-stream stream :external-format))))
+  (let ((stream (~>> (flex:make-external-format external-format)
+                     (flex:make-flexi-stream stream :external-format))))
     (with-output-to-string (s)
       (loop until (zerop (flex:peek-byte stream nil nil 0)) do
         (write-char (read-char stream) s))

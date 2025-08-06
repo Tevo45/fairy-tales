@@ -3,7 +3,7 @@
 (defpackage :fairy-tales/elf
   (:documentation "ELF parser, and related utilities.")
   (:use :cl :alexandria :serapeum :fairy-tales/parsing)
-  (:import-from :fairy-tales/ffi #:free #:with-stream-from-region)
+  (:import-from :fairy-tales/ffi #:free #:narrow #:with-stream-from-region)
   (:import-from :fairy-tales/mmap #:map-file)
   (:import-from :fairy-tales/stream #:annotate #:endianess #:word-size)
   (:import-from :flexi-streams)
@@ -44,7 +44,7 @@
   (:elfclass32 1)
   (:elfclass64 2))
 
-(defenum (encodings :form (unsigned 1)) ()
+(defenum (encoding :form (unsigned 1)) ()
   (:elfdata2lsb 1)
   (:elfdata2msb 2))
 
@@ -274,10 +274,10 @@
   (:loonggpu        267))
 
 (defclass elf ()
-  ((mapping :initarg :mapping :initform (required-argument :mapping))
+  ((mapping :initarg :mapping :initform (required-argument :mapping) :reader region)
 
    (ei-class      :type elf-class)
-   (ei-data       :type encodings)
+   (ei-data       :type encoding)
    (ei-version    :type (integer 1 *))
    (ei-osabi      :type abi)
    (ei-abiversion :type (integer 0 *))
@@ -322,7 +322,7 @@
           (magic stream #(127 "ELF"))
           (parsing (stream)
             (ei-class      `(enum elf-class))
-            (ei-data       `(enum encodings))
+            (ei-data       `(enum encoding))
             (ei-version    `(magic 1))
             (ei-osabi      `(enum abi))
             (ei-abiversion `(unsigned 1)))
@@ -355,33 +355,105 @@
             (warn "Potentially-unsupported ELF version ~a, thread carefully." e-version))
 
           (file-position stream e-shoff)
-          (parsing (stream)
-            (sections `(hash-from (collect ,e-shnum (section ,elf))
-                         :key name
-                         :test equal)))
+          (setf sections (read-form stream `(collect ,e-shnum (section ,elf))))
 
           (cancel :free-resources-on-failure))))))
 
-(defmethod section ((elf elf) section)
-  (values (gethash (sections elf) section)))
+(defmethod section ((elf elf) index)
+  (aref (sections elf) index))
+
+;; TODO section-named, section-index
+
+(defmacro with-stream-from-section ((stream section) &body body)
+  (with-thunk (body stream)
+    `(call-with-stream-from-section ,section ,body)))
+
+(defmethod string-table ((elf elf))
+  (with-slots (e-shstrndx) elf
+    (unless (zerop e-shstrndx)
+      (section elf e-shstrndx))))
+
+(defmethod string-table-value ((elf elf) index)
+  (when-let (section (string-table elf))
+    (with-stream-from-section (stream section)
+      ;; TODO which encoding?
+      (file-position stream index)
+      (read-form stream 'string))))
 
 
 
+(defenum (section-type :form word) ()
+  (:null     0)
+  (:progbits 1)
+  (:symtab   2)
+  (:strtab   3)
+  (:rela     4)
+  (:hash     5)
+  (:dynamic  6)
+  (:note     7)
+  (:nobits   8)
+  (:rel      9)
+  (:shlib    10)
+  (:dynsym   11)
+
+  (:loos   #x60000000)
+  (:hios   #x6fffffff)
+  (:loproc #x70000000)
+  (:hiproc #x7fffffff))
+
+(defun power-of-two-p (n)
+  (and (numberp n)
+       (not (zerop n))
+       (zerop (logand n (- n 1)))))
+
 (defclass section ()
   ((elf :initarg :elf :reader elf)
-   (name :reader name :initform "dummy")
 
-   (sh-name)
-   (sh-type)
-   (sh-flags)
-   (sh-addr)
-   (sh-offset)
-   (sh-size)
-   (sh-link)
-   (sh-info)
-   (sh-addralign)
-   (sh-entsize)))
+   (sh-name      :type (integer 0 *))
+   (sh-type      :type section-type :reader section-type)
+   (sh-flags     :type (integer 0 *)) ; TODO bitfield
+   (sh-addr      :type (integer 0 *) :reader address)
+   (sh-offset    :type (integer 0 *) :reader offset)
+   (sh-size      :type (integer 0 *) :reader size)
+   (sh-link      :type (integer 0 *))
+   (sh-info      :type (integer 0 *))
+   (sh-addralign :type (and (integer 0 *) (satisfies power-of-two-p)))
+   (sh-entsize   :type (integer 0 *))))
+
+(defmethod print-object ((section section) stream)
+  (print-unreadable-object (section stream :type t :identity t)
+    (format stream "~a ~a" (name section) (section-type section))))
 
 (defreader (section elf) (stream)
   (lret ((section (make-instance 'section :elf elf)))
-    ))
+    (with-slots (sh-name sh-type sh-flags sh-addr sh-offset sh-size sh-link sh-info
+                 sh-addralign sh-entsize) section
+      (parsing (stream)
+        (sh-name      `word)
+        (sh-type      `(enum section-type))
+        (sh-flags     `xword)
+        (sh-addr      `addr)
+        (sh-offset    `off)
+        (sh-size      `xword)
+        (sh-link      `word)
+        (sh-info      `word)
+        (sh-addralign `xword)
+        (sh-entsize   `xword)))))
+
+(defmethod region ((section section))
+  (narrow
+   (region (elf section))
+   :start (offset section)
+   :count (size section)))
+
+(defmethod call-with-stream-from-section ((section section) thunk)
+  (with-stream-from-region (stream (region section))
+    (funcall thunk stream)))
+
+(defmethod name ((section section))
+  (with-slots (sh-name elf) section
+    (string-table-value elf sh-name)))
+
+(defmethod link ((section section))
+  (with-slots (sh-link elf) section
+    (section elf sh-link)))
